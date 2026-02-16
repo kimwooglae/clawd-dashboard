@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Clawd Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; color: #333; padding: 20px; }
+h1 { font-size: 1.4rem; margin-bottom: 16px; }
+.controls { display: flex; gap: 12px; align-items: center; margin-bottom: 20px; flex-wrap: wrap; }
+.controls label { font-size: 0.85rem; color: #666; }
+.controls input, .controls select { padding: 6px 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 0.85rem; }
+.controls button { padding: 6px 14px; border: 1px solid #999; border-radius: 4px; background: #fff; cursor: pointer; font-size: 0.85rem; }
+.controls button:hover { background: #eee; }
+.controls button.active { background: #333; color: #fff; border-color: #333; }
+.summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 24px; }
+.card { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 16px; }
+.card .label { font-size: 0.75rem; color: #888; text-transform: uppercase; letter-spacing: 0.5px; }
+.card .value { font-size: 1.5rem; font-weight: 600; margin-top: 4px; }
+.charts { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.chart-box { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 16px; }
+.chart-box h2 { font-size: 0.9rem; margin-bottom: 12px; color: #555; }
+@media (max-width: 768px) { .charts { grid-template-columns: 1fr; } }
+.empty { text-align: center; padding: 60px 20px; color: #999; }
+</style>
+</head>
+<body>
+<h1>Clawd Dashboard</h1>
+
+<div class="controls">
+  <label>From <input type="date" id="dateFrom"></label>
+  <label>To <input type="date" id="dateTo"></label>
+  <button data-range="7" class="active">7d</button>
+  <button data-range="14">14d</button>
+  <button data-range="30">30d</button>
+  <button data-range="all">All</button>
+</div>
+
+<div class="summary" id="summary"></div>
+<div class="charts">
+  <div class="chart-box"><h2>Daily Cost ($)</h2><canvas id="costChart"></canvas></div>
+  <div class="chart-box"><h2>Daily Tokens</h2><canvas id="tokenChart"></canvas></div>
+  <div class="chart-box"><h2>Cost by Agent</h2><canvas id="agentCostChart"></canvas></div>
+  <div class="chart-box"><h2>Cost by Model</h2><canvas id="modelCostChart"></canvas></div>
+</div>
+<div class="empty" id="emptyMsg" style="display:none">No data yet. Run the cost aggregation cron to populate.</div>
+
+<script>
+const BASE = './data';
+const COLORS = ['#4e79a7','#f28e2b','#e15759','#76b7b2','#59a14f','#edc948','#b07aa1','#ff9da7','#9c755f','#bab0ac'];
+let allData = [];
+let charts = {};
+
+async function loadData() {
+  try {
+    const idx = await (await fetch(`${BASE}/index.json`)).json();
+    if (!idx.length) { document.getElementById('emptyMsg').style.display = ''; return; }
+    const files = await Promise.all(idx.map(d => fetch(`${BASE}/${d}.json`).then(r => r.json()).catch(() => null)));
+    allData = files.filter(Boolean).sort((a, b) => a.date.localeCompare(b.date));
+    if (!allData.length) { document.getElementById('emptyMsg').style.display = ''; return; }
+    initDateRange();
+    render();
+  } catch (e) {
+    document.getElementById('emptyMsg').style.display = '';
+  }
+}
+
+function initDateRange() {
+  const dates = allData.map(d => d.date);
+  document.getElementById('dateTo').value = dates[dates.length - 1];
+  setRange(7);
+}
+
+function setRange(days) {
+  const to = document.getElementById('dateTo').value || allData[allData.length - 1]?.date;
+  if (days === 'all') {
+    document.getElementById('dateFrom').value = allData[0]?.date || '';
+  } else {
+    const d = new Date(to);
+    d.setDate(d.getDate() - days + 1);
+    document.getElementById('dateFrom').value = d.toISOString().slice(0, 10);
+  }
+  render();
+}
+
+function getFiltered() {
+  const from = document.getElementById('dateFrom').value;
+  const to = document.getElementById('dateTo').value;
+  return allData.filter(d => (!from || d.date >= from) && (!to || d.date <= to));
+}
+
+function render() {
+  const data = getFiltered();
+  renderSummary(data);
+  renderCostChart(data);
+  renderTokenChart(data);
+  renderAgentCost(data);
+  renderModelCost(data);
+}
+
+function renderSummary(data) {
+  const totalCost = data.reduce((s, d) => s + (d.totalCost || 0), 0);
+  const totalTokens = data.reduce((s, d) => s + (d.totalTokens || 0), 0);
+  const days = data.length;
+  const avgCost = days ? totalCost / days : 0;
+  document.getElementById('summary').innerHTML = `
+    <div class="card"><div class="label">Total Cost</div><div class="value">$${totalCost.toFixed(2)}</div></div>
+    <div class="card"><div class="label">Avg Daily</div><div class="value">$${avgCost.toFixed(2)}</div></div>
+    <div class="card"><div class="label">Total Tokens</div><div class="value">${fmtNum(totalTokens)}</div></div>
+    <div class="card"><div class="label">Days</div><div class="value">${days}</div></div>
+  `;
+}
+
+function fmtNum(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+  return n.toString();
+}
+
+function makeOrUpdate(id, config) {
+  if (charts[id]) charts[id].destroy();
+  charts[id] = new Chart(document.getElementById(id), config);
+}
+
+function renderCostChart(data) {
+  makeOrUpdate('costChart', {
+    type: 'bar',
+    data: { labels: data.map(d => d.date), datasets: [{ label: 'Cost ($)', data: data.map(d => d.totalCost || 0), backgroundColor: '#4e79a7' }] },
+    options: { scales: { y: { beginAtZero: true } }, plugins: { legend: { display: false } } }
+  });
+}
+
+function renderTokenChart(data) {
+  makeOrUpdate('tokenChart', {
+    type: 'line',
+    data: { labels: data.map(d => d.date), datasets: [{ label: 'Tokens', data: data.map(d => d.totalTokens || 0), borderColor: '#59a14f', tension: 0.3, fill: false }] },
+    options: { scales: { y: { beginAtZero: true } }, plugins: { legend: { display: false } } }
+  });
+}
+
+function renderAgentCost(data) {
+  const agents = {};
+  data.forEach(d => { if (d.byAgent) Object.entries(d.byAgent).forEach(([a, v]) => { agents[a] = (agents[a] || 0) + (v.cost || 0); }); });
+  const sorted = Object.entries(agents).sort((a, b) => b[1] - a[1]);
+  makeOrUpdate('agentCostChart', {
+    type: 'doughnut',
+    data: { labels: sorted.map(s => s[0]), datasets: [{ data: sorted.map(s => s[1]), backgroundColor: COLORS }] },
+    options: { plugins: { legend: { position: 'right' } } }
+  });
+}
+
+function renderModelCost(data) {
+  const models = {};
+  data.forEach(d => { if (d.byModel) Object.entries(d.byModel).forEach(([m, v]) => { models[m] = (models[m] || 0) + (v.cost || 0); }); });
+  const sorted = Object.entries(models).sort((a, b) => b[1] - a[1]);
+  makeOrUpdate('modelCostChart', {
+    type: 'doughnut',
+    data: { labels: sorted.map(s => s[0]), datasets: [{ data: sorted.map(s => s[1]), backgroundColor: COLORS }] },
+    options: { plugins: { legend: { position: 'right' } } }
+  });
+}
+
+// Event listeners
+document.querySelectorAll('[data-range]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-range]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const r = btn.dataset.range;
+    setRange(r === 'all' ? 'all' : parseInt(r));
+  });
+});
+document.getElementById('dateFrom').addEventListener('change', render);
+document.getElementById('dateTo').addEventListener('change', render);
+
+loadData();
+</script>
+</body>
+</html>
